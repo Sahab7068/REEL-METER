@@ -9,11 +9,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
       - name: Extract project zip
         run: |
           if [ -f gradlew ]; then echo "Project already extracted"; exit 0; fi
@@ -27,63 +33,149 @@ jobs:
           found=$(find "$RUNNER_TEMP/unzipped" -name gradlew -type f | head -n 1)
           if [ -z "$found" ]; then echo "::error::gradlew not found inside the zip"; exit 1; fi
           cp -a "$(dirname "$found")/." .
-      - uses: actions/setup-java@v4
+
+      - name: Refuse committed signing files
+        run: |
+          found=$(find . -type f \( -iname '*.jks' -o -iname '*.keystore' -o -iname '*.p12' -o -iname '*.pfx' \))
+          if [ -n "$found" ]; then
+            echo "::error::A signing key file is in the repository or zip. Remove it and replace that key."
+            exit 1
+          fi
+
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
+          cache: gradle
+
+      - uses: gradle/actions/wrapper-validation@v6
+
+      - name: Install Android SDK packages
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-36" "build-tools;35.0.0"
+
+      - name: Developer details from repository variables
+        env:
+          DEVELOPER_NAME: ${{ vars.DEVELOPER_NAME }}
+          SUPPORT_EMAIL: ${{ vars.SUPPORT_EMAIL }}
+          WEBSITE: ${{ vars.WEBSITE }}
+        run: |
+          for name in DEVELOPER_NAME SUPPORT_EMAIL WEBSITE; do
+            value="${!name}"
+            if [ -n "$value" ]; then echo "ORG_GRADLE_PROJECT_$name=$value" >> "$GITHUB_ENV"; fi
+          done
+
+      - name: Unit tests and debug APK
+        run: bash ./gradlew testDebugUnitTest assembleDebug
+
+      - uses: actions/upload-artifact@v7
         with:
-          packages: platform-tools
-      - uses: gradle/actions/setup-gradle@v4
+          name: app-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
 
-      - name: Install SDK platform
-        run: sdkmanager "platforms;android-36" "build-tools;35.0.0"
-
-      - name: Prepare signing
+      - name: Prepare release signing
+        if: github.event_name != 'pull_request'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
-            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
-            echo "SIGNING=release-key" >> "$GITHUB_ENV"
-          else
-            echo "SIGNING=DEBUG-SIGNED-not-for-Play-Store" >> "$GITHUB_ENV"
+          missing=""
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Release build stopped. Missing repository secrets:$missing. The debug APK above is still available."
+            exit 1
           fi
+          umask 077
+          if ! printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/upload.jks"; then
+            echo "::error::KEYSTORE_BASE64 is not valid Base64."
+            exit 1
+          fi
+          if ! keytool -list -keystore "$RUNNER_TEMP/upload.jks" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" > /dev/null 2>&1; then
+            echo "::error::Keystore cannot be opened. Check KEYSTORE_BASE64, KEYSTORE_PASSWORD and KEY_ALIAS."
+            exit 1
+          fi
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/upload.jks" >> "$GITHUB_ENV"
 
-      - name: Test and build
+      - name: Signed release APK and AAB
+        if: github.event_name != 'pull_request'
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: bash ./gradlew testDebugUnitTest assembleDebug assembleRelease bundleRelease --stacktrace
+        run: bash ./gradlew assembleRelease bundleRelease
 
-      - uses: actions/upload-artifact@v4
+      - name: Verify release signatures
+        if: github.event_name != 'pull_request'
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          AAB=app/build/outputs/bundle/release/app-release.aab
+          fingerprint() { grep -m1 'SHA256:' | awk '{print $2}'; }
+          expected=$(keytool -list -v -keystore "$KEYSTORE_PATH" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" | fingerprint)
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$APK"
+          jarsigner -verify "$AAB" | grep -q "jar verified" || { echo "::error::AAB is not signed."; exit 1; }
+          for file in "$APK" "$AAB"; do
+            actual=$(keytool -printcert -jarfile "$file" 2>/dev/null | fingerprint)
+            if [ -z "$actual" ]; then
+              actual=$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$file" \
+                | grep -m1 'certificate SHA-256' | awk '{print $NF}' | tr 'a-f' 'A-F' | sed 's/../&:/g; s/:$//')
+            fi
+            if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+              echo "::error::$file is not signed with your upload key."
+              exit 1
+            fi
+          done
+          echo "UPLOAD_CERT=$expected" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
         with:
-          name: app-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
-      - uses: actions/upload-artifact@v4
-        with:
-          name: app-release-apk-${{ env.SIGNING }}
+          name: app-release-apk
           path: app/build/outputs/apk/release/app-release.apk
-      - uses: actions/upload-artifact@v4
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
         with:
-          name: app-release-aab-${{ env.SIGNING }}
+          name: app-release-aab
           path: app/build/outputs/bundle/release/app-release.aab
-      - uses: actions/upload-artifact@v4
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: test-results
-          path: app/build/reports/tests
+          name: unit-test-results
+          path: |
+            app/build/reports/tests
+            app/build/test-results
+          if-no-files-found: warn
+
+      - name: Remove signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/upload.jks"
 
       - name: Summary
         if: always()
+        env:
+          STATUS: ${{ job.status }}
         run: |
           {
             echo "## REEL METER build"
-            echo "- Status: ${{ job.status }}"
-            echo "- Version: 1.0.0"
-            echo "- Variants: debug, release"
-            echo "- Signing: $SIGNING"
-            echo "- Artifacts: debug APK, release APK, release AAB, test results"
+            echo "- Status: $STATUS"
+            echo "- Run number: $GITHUB_RUN_NUMBER (added to versionCode)"
+            if [ -n "$UPLOAD_CERT" ]; then
+              echo "- Release APK and AAB signature verified"
+              echo "- Upload certificate SHA-256: $UPLOAD_CERT"
+            else
+              echo "- No verified release build in this run"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"

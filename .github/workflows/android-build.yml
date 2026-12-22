@@ -14,6 +14,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Extract project zip
+        run: |
+          if [ -f gradlew ]; then echo "Project already extracted"; exit 0; fi
+          shopt -s nullglob
+          zips=(*.zip)
+          if [ ${#zips[@]} -ne 1 ]; then
+            echo "::error::Keep exactly one project zip in the repository. Found ${#zips[@]}."
+            exit 1
+          fi
+          unzip -q "${zips[0]}" -d "$RUNNER_TEMP/unzipped"
+          found=$(find "$RUNNER_TEMP/unzipped" -name gradlew -type f | head -n 1)
+          if [ -z "$found" ]; then echo "::error::gradlew not found inside the zip"; exit 1; fi
+          cp -a "$(dirname "$found")/." .
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
